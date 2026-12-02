@@ -21,6 +21,8 @@ from multiprocessing import shared_memory
 
 import numpy as np
 
+from . import compact
+
 
 class ReadOnlySegment:
     """Read-only view of a POSIX shared-memory segment.
@@ -127,32 +129,65 @@ def review_one(session, args, item: dict) -> bool:
         size = claim["size"]
         expected = claim["digest"]
         width, height = claim["width"], claim["height"]
+        encoding = claim.get("encoding", compact.ENCODING_RAW)
+        segment_size = claim.get("segment_size", size)
 
+        # Read the shared segment directly from the claim info.  In compact
+        # mode the segment is short; decode span by span so the hash is built
+        # over the original mask while only the current chunk is expanded.
         digest = hashlib.sha256()
         collected = bytearray()
         offset = 0
-        while offset < size:
-            length = min(args.chunk, size - offset)
-            # Re-attach per chunk: this mimics independent readers and proves
-            # the claim (not the local mapping) is what keeps the slot alive.
-            view = ReadOnlySegment(shm_name, size)
+        if encoding == compact.ENCODING_RAW:
+            while offset < size:
+                length = min(args.chunk, size - offset)
+                # Re-attach per chunk: this mimics independent readers and
+                # proves the claim (not the local mapping) keeps the slot.
+                view = ReadOnlySegment(shm_name, size)
+                try:
+                    chunk = view.read(offset, length)
+                finally:
+                    view.close()
+                collected.extend(chunk)
+                digest.update(chunk)
+                offset += len(chunk)
+                if args.delay_ms:
+                    time.sleep(args.delay_ms / 1000.0)
+        else:
+            # Attach to the compact segment; the whole encoded payload is at
+            # most ceil(pixels/8) bytes (and <=128 for RLE).  Each slow-read
+            # iteration still only decodes the current logical chunk.
+            segment = ReadOnlySegment(shm_name, segment_size)
             try:
-                chunk = view.read(offset, length)
+                encoded = segment.read(0, segment_size)
             finally:
-                view.close()
-            collected.extend(chunk)
-            digest.update(chunk)
-            offset += len(chunk)
-            if args.delay_ms:
-                time.sleep(args.delay_ms / 1000.0)
+                segment.close()
+            while offset < size:
+                end = min(offset + args.chunk, size)
+                chunk = compact.decode_span(
+                    encoding,
+                    encoded,
+                    start=offset,
+                    end=end,
+                    pixel_count=size,
+                )
+                if not chunk:
+                    break
+                collected.extend(chunk)
+                digest.update(chunk)  # hash over original mask bytes
+                offset += len(chunk)
+                if args.delay_ms:
+                    time.sleep(args.delay_ms / 1000.0)
 
+        # Only now, after the full read, compare against the claim digest.
         ok = digest.hexdigest() == expected
         defects = int(np.count_nonzero(
             np.frombuffer(bytes(collected), dtype=np.uint8).reshape(height, width)
         ))
         verdict = "OK" if ok else "DIGEST-MISMATCH"
         print(
-            f"[reviewer] {rid[:8]} {verdict} bytes={len(collected)} "
+            f"[reviewer] {rid[:8]} {verdict} enc={encoding} "
+            f"segment={segment_size}B logical={len(collected)}B "
             f"defects={defects} ({width}x{height})",
             flush=True,
         )

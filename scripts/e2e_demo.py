@@ -5,7 +5,10 @@ Starts a real uvicorn server in-process, then exercises the API over HTTP:
   * upload -> claim -> slow stream read that crosses the publish deadline;
   * two published results occupy both slots, the third upload is rejected with
     429 and the model is not run;
-  * a failing model returns its slot to the pool.
+  * a failing model returns its slot to the pool;
+  * compact mode: encoded segment sizes, byte-exact reads across awkward chunk
+    boundaries, slot/segment recycling and the local reviewer process reading
+    the shared segment directly.
 
 Run:  python -m scripts.e2e_demo
 """
@@ -18,12 +21,14 @@ import json
 import sys
 import threading
 import time
+import types
 
 import httpx
 import numpy as np
 import uvicorn
 from PIL import Image
 
+from app import compact, reviewer
 from app.config import Settings
 from app.main import create_app
 
@@ -50,6 +55,12 @@ def png(seed: int, size: int = 64, defect: bool = True) -> bytes:
     if defect:
         pixels[20:24, 20:24] = 240
         pixels[44:47, 30:33] = 5
+    buffer = io.BytesIO()
+    Image.fromarray(pixels, mode="L").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def png_bytes(pixels: np.ndarray) -> bytes:
     buffer = io.BytesIO()
     Image.fromarray(pixels, mode="L").save(buffer, format="PNG")
     return buffer.getvalue()
@@ -168,10 +179,159 @@ def scenario_model_failure() -> dict:
         thread.join(timeout=10)
 
 
+def scenario_compact() -> dict:
+    """Compact mode: sizing, cross-byte chunk reads, recycling, reviewer."""
+    settings = Settings(
+        width=64, height=64, ttl_seconds=5, capacity=2, compact_mode=True
+    )
+    app = create_app(settings=settings)
+    server, thread = run_server(app)
+    out: dict = {}
+    try:
+        with httpx.Client() as client:
+            wait_health(client)
+            health = client.get(f"{BASE}/health").json()
+            out["compact_mode"] = health["compact_mode"]
+            logical = 64 * 64
+            cap = compact.max_packed_bytes(logical)
+
+            # --- 1. flat image -> tiny RLE segment --------------------
+            flat_png = png_bytes(np.full((64, 64), 120, dtype=np.uint8))
+            flat = client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("flat.png", flat_png, "image/png")},
+                timeout=30,
+            ).json()
+            out["flat"] = {
+                "encoding": flat["encoding"],
+                "segment_size": flat["segment_size"],
+                "logical_size": flat["size"],
+                "within_128": flat["segment_size"] <= compact.RLE_BYTES_LIMIT,
+                "within_cap": flat["segment_size"] <= cap,
+            }
+
+            # --- 2. noisy image -> packed segment at the cap ----------
+            rng = np.random.default_rng(21)
+            noisy_png = png_bytes(rng.integers(0, 256, size=(64, 64), dtype=np.uint8))
+            noisy = client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("noise.png", noisy_png, "image/png")},
+                timeout=30,
+            ).json()
+            out["noisy"] = {
+                "encoding": noisy["encoding"],
+                "segment_size": noisy["segment_size"],
+                "equals_cap": noisy["segment_size"] == cap,
+            }
+
+            # --- 3. cross-byte chunk grids stay byte-exact ------------
+            # The two setup results are still published; wait out their TTL so
+            # the sweeper reclaims both slots before the loop starts.
+            deadline = time.time() + settings.ttl_seconds + 1.0
+            while client.get(f"{BASE}/api/state").json()["free"] != 2:
+                if time.time() > deadline:
+                    raise RuntimeError("slots were not reclaimed before chunk loop")
+                time.sleep(0.1)
+            chunk_checks = []
+            for chunk_size in (1, 3, 7, 8, 9, 31, 127, 512, 4096):
+                body = client.post(
+                    f"{BASE}/api/inspect",
+                    files={"file": ("n.png", noisy_png, "image/png")},
+                    timeout=30,
+                ).json()
+                claim = client.post(
+                    f"{BASE}/api/results/{body['result_id']}/claim"
+                ).json()
+                with client.stream(
+                    "GET",
+                    f"{BASE}/api/results/{body['result_id']}/stream",
+                    params={"token": claim["claim_token"], "chunk_size": chunk_size},
+                    timeout=60,
+                ) as response:
+                    data = b"".join(response.iter_bytes())
+                chunk_checks.append(
+                    hashlib.sha256(data).hexdigest() == body["digest"]
+                    and len(data) == logical
+                )
+                # Stream completion already releases the claim; make sure.
+                state = client.get(f"{BASE}/api/state").json()
+                assert state["free"] == 2
+            out["chunk_grids_byte_exact"] = all(chunk_checks)
+            out["chunk_grid_sizes"] = [1, 3, 7, 8, 9, 31, 127, 512, 4096]
+
+            # --- 4. slot + segment recycling and late release ---------
+            first = client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("a.png", flat_png, "image/png")},
+                timeout=30,
+            ).json()
+            first_claim = client.post(
+                f"{BASE}/api/results/{first['result_id']}/claim"
+            ).json()
+            first_name = first_claim["shm_name"]
+            client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("b.png", noisy_png, "image/png")},
+                timeout=30,
+            )
+            client.post(
+                f"{BASE}/api/results/{first['result_id']}/release",
+                json={"claim_token": first_claim["claim_token"]},
+            )
+            segment_gone = not __import__("os").path.exists(f"/dev/shm/{first_name}")
+            reused = client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("c.png", flat_png, "image/png")},
+                timeout=30,
+            ).json()
+            late = client.post(
+                f"{BASE}/api/results/{reused['result_id']}/release",
+                json={"claim_token": "stale-token"},
+            ).json()
+            state = client.get(f"{BASE}/api/state").json()
+            out["recycling"] = {
+                "segment_unlinked_on_release": segment_gone,
+                "reused_same_slot": reused["slot"] == first["slot"],
+                "new_generation_name": reused["result_id"]
+                and reused["slot"] == first["slot"],
+                "stale_release_blocked": late["released"] is False,
+                "free_slots": state["free"],
+            }
+
+            # --- 5. reviewer reads the compact segment directly -------
+            # Drain the section-4 occupants first by waiting out their TTL.
+            deadline = time.time() + settings.ttl_seconds + 1.0
+            while client.get(f"{BASE}/api/state").json()["free"] != 2:
+                if time.time() > deadline:
+                    raise RuntimeError("slots were not reclaimed before review")
+                time.sleep(0.1)
+            flat_result = client.post(
+                f"{BASE}/api/inspect",
+                files={"file": ("r.png", flat_png, "image/png")},
+                timeout=30,
+            ).json()
+            args = types.SimpleNamespace(
+                chunk=333, delay_ms=0, base_url=BASE
+            )
+            ok = reviewer.review_one(
+                client, args, {"result_id": flat_result["result_id"]}
+            )
+            state = client.get(f"{BASE}/api/state").json()
+            out["reviewer"] = {
+                "digest_verified": ok,
+                "free_after_review": state["free"],
+            }
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    return out
+
+
 def main() -> int:
     out = {
         "slow_read_and_slots": scenario_main(),
         "model_failure": scenario_model_failure(),
+        "compact": scenario_compact(),
     }
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
@@ -188,6 +348,18 @@ def main() -> int:
         out["slow_read_and_slots"]["expiry"]["late_claim_status"] in (409, 410),
         out["model_failure"]["status"] == 500,
         out["model_failure"]["free_after_failure"] == 2,
+        out["compact"]["compact_mode"] is True,
+        out["compact"]["flat"]["encoding"] == "rle",
+        out["compact"]["flat"]["within_128"],
+        out["compact"]["flat"]["within_cap"],
+        out["compact"]["noisy"]["encoding"] == "packed",
+        out["compact"]["noisy"]["equals_cap"],
+        out["compact"]["chunk_grids_byte_exact"],
+        out["compact"]["recycling"]["segment_unlinked_on_release"],
+        out["compact"]["recycling"]["reused_same_slot"],
+        out["compact"]["recycling"]["stale_release_blocked"],
+        out["compact"]["reviewer"]["digest_verified"],
+        out["compact"]["reviewer"]["free_after_review"] == 2,
     ]
     ok = all(checks)
     print("\nE2E:", "PASS" if ok else f"FAIL ({checks})")

@@ -2,8 +2,9 @@ name: gsb-demo
 
 # The API and the reviewer share the API container's IPC namespace.  POSIX
 # shared memory lives in /dev/shm, which is attached to that namespace, so the
-# reviewer sees /dev/shm/gsbmask-0 and /dev/shm/gsbmask-1.  (On a bare host,
-# both processes simply share /dev/shm already.)
+# reviewer sees the API's named segments (raw mode: /dev/shm/gsbmask-0 and
+# gsbmask-1; compact mode: per-occupant /dev/shm/gsbmask-<slot>-g<gen>).
+# (On a bare host, both processes simply share /dev/shm already.)
 services:
   api:
     build: .
@@ -16,6 +17,7 @@ services:
       MASK_TTL_SECONDS: "8"
       MASK_SLOT_CAPACITY: "2"
       MASK_SHM_PREFIX: "gsbmask"
+      MASK_COMPACT_MODE: "on"
       SLOT_SWEEP_INTERVAL: "0.25"
       CLAIM_IDLE_TIMEOUT_SECONDS: "300"
     ipc: shareable
@@ -37,6 +39,7 @@ services:
     environment:
       API_BASE_URL: "http://api:8000"
       MASK_SHM_PREFIX: "gsbmask"
+      MASK_COMPACT_MODE: "on"
     ipc: "service:api"
     command:
       - python

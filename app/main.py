@@ -46,6 +46,7 @@ def create_app(
             prefix=settings.shm_prefix,
             clock=clock,
             claim_idle_timeout=settings.claim_idle_timeout,
+            compact_mode=settings.compact_mode,
         )
         app.state.slots = slots
         app.state.settings = settings
@@ -111,6 +112,7 @@ def create_app(
             "height": settings.height,
             "ttl_seconds": settings.ttl_seconds,
             "capacity": settings.capacity,
+            "compact_mode": settings.compact_mode,
         }
 
     @app.get("/api/state")
@@ -184,6 +186,8 @@ def create_app(
                 reservation, mask, settings.ttl_seconds, stats
             )
         except Exception as exc:
+            # Model failure or compact allocation/publish failure: hand the
+            # reservation back and return the slot to the pool.
             slots().abort(reservation)
             return error(500, "model_failed", f"inference failed: {exc}")
 
@@ -196,6 +200,8 @@ def create_app(
             "ttl_seconds": published.ttl_seconds,
             "digest": published.digest,
             "stats": stats,
+            "encoding": published.encoding,
+            "segment_size": published.segment_size,
             "claim_url": f"/api/results/{published.result_id}/claim",
             "read_url": f"/api/results/{published.result_id}/stream",
         }
@@ -217,6 +223,8 @@ def create_app(
             "height": claimed.height,
             "digest": claimed.digest,
             "stats": claimed.stats,
+            "encoding": claimed.encoding,
+            "segment_size": claimed.segment_size,
             "claimed_at_monotonic": claimed.claimed_at,
             "publish_expires_at_monotonic": claimed.publish_expires_at,
             "note": "the claim survives the publish deadline until released",
@@ -280,6 +288,8 @@ def create_app(
             "X-Mask-Size": str(claim_view.size),
             "X-Mask-Width": str(claim_view.width),
             "X-Mask-Height": str(claim_view.height),
+            "X-Mask-Encoding": claim_view.encoding,
+            "X-Mask-Segment-Size": str(claim_view.segment_size),
             "Cache-Control": "no-store",
             "Content-Length": str(claim_view.size),
         }
@@ -305,7 +315,12 @@ def create_app(
         return Response(
             content=data,
             media_type="application/octet-stream",
-            headers={"X-Mask-Digest": claim_view.digest, "Cache-Control": "no-store"},
+            headers={
+                "X-Mask-Digest": claim_view.digest,
+                "X-Mask-Encoding": claim_view.encoding,
+                "X-Mask-Segment-Size": str(claim_view.segment_size),
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.get("/")

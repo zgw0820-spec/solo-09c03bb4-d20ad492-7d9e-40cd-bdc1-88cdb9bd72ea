@@ -26,11 +26,14 @@ class Settings:
     sweep_interval: float = 0.25
     claim_idle_timeout: float | None = 120.0
     shm_prefix: str | None = None
+    compact_mode: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
         raw_idle = os.environ.get("CLAIM_IDLE_TIMEOUT_SECONDS", "120")
         idle = None if raw_idle.strip().lower() in {"", "none", "off"} else float(raw_idle)
+        raw_compact = os.environ.get("MASK_COMPACT_MODE", "off").strip().lower()
+        compact = raw_compact in {"1", "true", "yes", "on", "compact"}
         return cls(
             width=_env_int("MASK_WIDTH", 64),
             height=_env_int("MASK_HEIGHT", 64),
@@ -40,4 +43,5 @@ class Settings:
             sweep_interval=_env_float("SLOT_SWEEP_INTERVAL", 0.25),
             claim_idle_timeout=idle,
             shm_prefix=os.environ.get("MASK_SHM_PREFIX") or None,
+            compact_mode=compact,
         )

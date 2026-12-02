@@ -8,8 +8,20 @@ State machine per slot::
       +-------------------+-------------------+--------------------+
         (held slots are also reclaimed if their reader goes idle)
 
-* Exactly ``capacity`` (default 2) named shared-memory segments are created
-  once at startup.  Each segment carries one mask of a fixed byte size.
+Two storage modes share the exact same state machine:
+
+* **raw mode** (the original behaviour): ``capacity`` fixed-size named
+  segments are created once at startup and every mask occupies one byte per
+  pixel for the whole lifetime of the slot.
+* **compact mode**: reserving a slot still happens before inference, but no
+  shared segment exists while the slot is free.  Only after a mask is produced
+  does ``commit`` encode it (see :mod:`app.compact`) and allocate a segment
+  sized to the encoded length -- never more than ``ceil(pixels / 8)`` bytes,
+  and at most 128 bytes for an RLE payload.  Releasing, reaping or aborting a
+  compact slot unlinks its segment, so the segment is reclaimed together with
+  the slot.  Every compact segment name carries the slot generation, so a late
+  release from an old claim can never touch a new mask.
+
 * ``published`` results may be claimed exactly once and only before their
   deadline.  A result that is never claimed before the deadline is reaped and
   its slot returns to the pool.
@@ -42,6 +54,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from . import compact
+
 STATUS_FREE = "free"
 STATUS_RESERVED = "reserved"
 STATUS_PUBLISHED = "published"
@@ -69,6 +83,7 @@ def _create_segment(name: str, size: int) -> shared_memory.SharedMemory:
             pass
         return shared_memory.SharedMemory(name=name, create=True, size=size)
 
+
 class ClaimRejected(RuntimeError):
     """The result cannot be claimed (unknown, expired, or already claimed)."""
 
@@ -80,7 +95,7 @@ class ClaimRejected(RuntimeError):
 @dataclass
 class Slot:
     index: int
-    shm: shared_memory.SharedMemory
+    shm: Optional[shared_memory.SharedMemory]
     size: int
     status: str = STATUS_FREE
     result_id: Optional[str] = None
@@ -93,6 +108,9 @@ class Slot:
     generation: int = 0
     stats: dict = field(default_factory=dict)
     digest: str = ""
+    # Compact-mode bookkeeping (raw slots stay on compact.ENCODING_RAW).
+    encoding: str = compact.ENCODING_RAW
+    segment_size: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,6 +126,8 @@ class Published:
     ttl_seconds: float
     expires_at: float
     digest: str
+    encoding: str = compact.ENCODING_RAW
+    segment_size: int = 0
 
 
 @dataclass(frozen=True)
@@ -122,6 +142,8 @@ class Claim:
     publish_expires_at: float
     stats: dict
     digest: str
+    encoding: str = compact.ENCODING_RAW
+    segment_size: int = 0
 
 
 class SlotManager:
@@ -133,6 +155,7 @@ class SlotManager:
         prefix: Optional[str] = None,
         clock: Callable[[], float] = time.monotonic,
         claim_idle_timeout: Optional[float] = 120.0,
+        compact_mode: bool = False,
     ) -> None:
         if width <= 0 or height <= 0:
             raise ValueError("width and height must be positive")
@@ -143,6 +166,8 @@ class SlotManager:
         self.height = height
         self.byte_size = width * height
         self.capacity = capacity
+        self.compact_mode = bool(compact_mode)
+        self.compact_cap = compact.max_packed_bytes(self.byte_size)
         self.prefix = prefix or f"gsb-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._clock = clock
         self.claim_idle_timeout = claim_idle_timeout
@@ -156,18 +181,24 @@ class SlotManager:
         created: list[Slot] = []
         try:
             for index in range(capacity):
-                name = f"{self.prefix}-{index}"
-                shm = _create_segment(name, self.byte_size)
-                slot = Slot(index=index, shm=shm, size=self.byte_size)
+                if self.compact_mode:
+                    # No segment yet: compact slots only allocate once a mask
+                    # has actually been produced.
+                    slot = Slot(index=index, shm=None, size=self.byte_size)
+                else:
+                    name = f"{self.prefix}-{index}"
+                    shm = _create_segment(name, self.byte_size)
+                    slot = Slot(
+                        index=index,
+                        shm=shm,
+                        size=self.byte_size,
+                        segment_size=self.byte_size,
+                    )
                 created.append(slot)
                 self._slots.append(slot)
         except Exception:
             for slot in created:
-                try:
-                    slot.shm.close()
-                    slot.shm.unlink()
-                except Exception:
-                    pass
+                self._close_slot_segment(slot)
             raise
 
     # -- helpers -------------------------------------------------------
@@ -187,7 +218,28 @@ class SlotManager:
                 return slot
         return None
 
+    def _close_slot_segment(self, slot: Slot) -> None:
+        """Detach and (where possible) unlink a slot's current segment."""
+        if slot.shm is None:
+            return
+        shm = slot.shm
+        slot.shm = None
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
     def _clear(self, slot: Slot) -> None:
+        if self.compact_mode:
+            # The per-occupant segment dies with the slot; the generation in
+            # its name guarantees a fresh segment for the next occupant.
+            self._close_slot_segment(slot)
+        else:
+            # Overwrite the payload so a freed slot never leaks the old mask.
+            slot.shm.buf[: slot.size] = bytes(slot.size)
         slot.status = STATUS_FREE
         slot.result_id = None
         slot.expires_at = 0.0
@@ -198,8 +250,8 @@ class SlotManager:
         slot.owner = None
         slot.stats = {}
         slot.digest = ""
-        # Overwrite the payload so a freed slot never leaks the old mask.
-        slot.shm.buf[: slot.size] = bytes(slot.size)
+        slot.encoding = compact.ENCODING_RAW
+        slot.segment_size = 0
 
     def _expire_published_locked(self) -> list[dict]:
         now = self._now()
@@ -263,6 +315,8 @@ class SlotManager:
             slot.owner = None
             slot.stats = {}
             slot.digest = ""
+            slot.encoding = compact.ENCODING_RAW
+            slot.segment_size = 0
             return Reservation(slot_index=slot.index, reservation_id=reservation_id)
 
     def abort(self, reservation: Reservation) -> bool:
@@ -277,6 +331,37 @@ class SlotManager:
                 self._event("aborted", slot=slot.index)
                 return True
             return False
+
+    def _commit_compact_locked(
+        self, slot: Slot, payload: np.ndarray, raw: bytes
+    ) -> tuple[str, bytes]:
+        """Encode the mask and allocate a segment sized to the encoding."""
+        encoding, encoded = compact.encode_mask(payload)
+        if len(encoded) > self.compact_cap or len(encoded) <= 0:
+            raise RuntimeError("compact encoding violates the segment size bound")
+        if encoding == compact.ENCODING_RLE and len(encoded) > compact.RLE_BYTES_LIMIT:
+            raise RuntimeError("RLE encoding violates its 128-byte bound")
+
+        # The generation only advances once the segment actually exists, so a
+        # failed allocation never burns a generation.
+        generation = self._generation + 1
+        name = f"{self.prefix}-{slot.index}-g{generation}"
+        # Sized exactly to the encoded payload; allocation happens only now.
+        shm = _create_segment(name, len(encoded))
+        try:
+            shm.buf[: len(encoded)] = encoded
+        except Exception:
+            shm.close()
+            shm.unlink()
+            raise
+        self._generation = generation
+        slot.shm = shm
+        slot.encoding = encoding
+        slot.segment_size = len(encoded)
+        slot.generation = generation
+        # The digest always describes the *original* raw mask bytes.
+        slot.digest = hashlib.sha256(raw).hexdigest()
+        return encoding, encoded
 
     def commit(
         self,
@@ -301,9 +386,25 @@ class SlotManager:
                 or slot.reservation_id != reservation.reservation_id
             ):
                 raise RuntimeError("reservation is no longer valid")
-            slot.shm.buf[: self.byte_size] = raw
 
-            self._generation += 1
+            encoding = compact.ENCODING_RAW
+            segment_size = self.byte_size
+            try:
+                if self.compact_mode:
+                    encoding, _encoded = self._commit_compact_locked(slot, payload, raw)
+                    segment_size = slot.segment_size
+                else:
+                    slot.shm.buf[: self.byte_size] = raw
+                    slot.encoding = compact.ENCODING_RAW
+                    slot.segment_size = self.byte_size
+                    self._generation += 1
+                    slot.generation = self._generation
+                    slot.digest = hashlib.sha256(raw).hexdigest()
+            except Exception:
+                # Publishing failed: hand the slot back with no occupant.
+                self._clear(slot)
+                raise
+
             result_id = uuid.uuid4().hex
             slot.status = STATUS_PUBLISHED
             slot.result_id = result_id
@@ -312,17 +413,23 @@ class SlotManager:
             slot.claim_token = None
             slot.claimed_at = 0.0
             slot.last_read_at = 0.0
-            slot.generation = self._generation
             slot.stats = dict(stats or {})
-            slot.digest = hashlib.sha256(raw).hexdigest()
             self._by_result[result_id] = slot
-            self._event("published", slot=slot.index, result_id=result_id)
+            self._event(
+                "published",
+                slot=slot.index,
+                result_id=result_id,
+                encoding=slot.encoding,
+                segment_size=slot.segment_size,
+            )
             return Published(
                 result_id=result_id,
                 slot_index=slot.index,
                 ttl_seconds=float(ttl_seconds),
                 expires_at=slot.expires_at,
                 digest=slot.digest,
+                encoding=slot.encoding,
+                segment_size=segment_size,
             )
 
     def publish(self, mask: np.ndarray, ttl_seconds: float, stats: dict) -> Published:
@@ -376,7 +483,12 @@ class SlotManager:
     def read_chunk(
         self, result_id: str, claim_token: str, offset: int, length: int
     ) -> bytes:
-        """Copy a chunk out of a held slot.  Held claims survive the deadline."""
+        """Copy a chunk of *original mask bytes* out of a held slot.
+
+        Raw slots return the stored bytes directly; compact slots decode only
+        the requested span, so a slow reader never expands the whole mask.
+        Held claims survive the publish deadline.
+        """
         with self._lock:
             slot = self._by_result.get(result_id)
             if (
@@ -391,7 +503,18 @@ class SlotManager:
                 return b""
             slot.last_read_at = self._now()
             end = min(offset + length, slot.size)
-            return bytes(slot.shm.buf[offset:end])
+            if not self.compact_mode:
+                return bytes(slot.shm.buf[offset:end])
+
+            # Compact: read the encoded segment and expand just this span.
+            encoded = bytes(slot.shm.buf[: slot.segment_size])
+            return compact.decode_span(
+                slot.encoding,
+                encoded,
+                start=offset,
+                end=end,
+                pixel_count=self.byte_size,
+            )
 
     def release(self, result_id: str, claim_token: str) -> dict:
         """Release a claim.  Stale/duplicate releases are harmless no-ops."""
@@ -404,7 +527,12 @@ class SlotManager:
                 self._event("release_ignored", result_id=result_id, reason="stale")
                 return {"released": False, "reason": "stale_claim_token"}
             self._by_result.pop(result_id, None)
-            self._event("released", slot=slot.index, result_id=result_id)
+            self._event(
+                "released",
+                slot=slot.index,
+                result_id=result_id,
+                encoding=slot.encoding,
+            )
             self._clear(slot)
             return {"released": True, "slot": slot.index}
 
@@ -443,6 +571,9 @@ class SlotManager:
                 "state": slot.status,
                 "width": self.width,
                 "height": self.height,
+                "size": slot.size,
+                "encoding": slot.encoding,
+                "segment_size": slot.segment_size,
                 "stats": dict(slot.stats),
                 "expires_in": round(max(0.0, slot.expires_at - now), 3)
                 if slot.status == STATUS_PUBLISHED
@@ -467,6 +598,8 @@ class SlotManager:
                         "width": self.width,
                         "height": self.height,
                         "size": slot.size,
+                        "encoding": slot.encoding,
+                        "segment_size": slot.segment_size,
                         "expires_in": round(max(0.0, slot.expires_at - now), 3),
                         "stats": dict(slot.stats),
                     }
@@ -484,6 +617,9 @@ class SlotManager:
                         "slot": slot.index,
                         "status": slot.status,
                         "result_id": slot.result_id,
+                        "encoding": slot.encoding,
+                        "segment_size": slot.segment_size,
+                        "logical_size": slot.size,
                         "expires_in": round(max(0.0, slot.expires_at - now), 3)
                         if slot.status == STATUS_PUBLISHED
                         else None,
@@ -492,6 +628,8 @@ class SlotManager:
             return {
                 "capacity": self.capacity,
                 "free": sum(1 for s in self._slots if s.status == STATUS_FREE),
+                "compact_mode": self.compact_mode,
+                "compact_cap_bytes": self.compact_cap if self.compact_mode else None,
                 "slots": slots,
             }
 
@@ -501,13 +639,7 @@ class SlotManager:
                 return
             self._closed = True
             for slot in self._slots:
-                try:
-                    slot.shm.close()
-                finally:
-                    try:
-                        slot.shm.unlink()
-                    except FileNotFoundError:
-                        pass
+                self._close_slot_segment(slot)
             self._slots.clear()
             self._by_result.clear()
 
@@ -515,7 +647,7 @@ class SlotManager:
         return Claim(
             result_id=slot.result_id or "",
             claim_token=token,
-            shm_name=slot.shm.name,
+            shm_name=slot.shm.name if slot.shm is not None else "",
             size=slot.size,
             width=self.width,
             height=self.height,
@@ -523,4 +655,6 @@ class SlotManager:
             publish_expires_at=slot.expires_at,
             stats=dict(slot.stats),
             digest=slot.digest,
+            encoding=slot.encoding,
+            segment_size=slot.segment_size,
         )
